@@ -28,6 +28,7 @@ class FakeSpotify:
         self.saved = []
         self.created_playlists = []
         self.cover_uploads = []
+        self.playlist_contents = {}
 
     def me(self):
         return {'id': 'user'}
@@ -50,6 +51,11 @@ class FakeSpotify:
         if self.save_errors:
             raise self.save_errors.pop(0)
         self.saved.append(list(tracks))
+        self.playlist_contents.setdefault(playlist_id, []).extend(tracks)
+
+    def playlist_items(self, playlist_id, limit=50, offset=0):
+        tracks = self.playlist_contents.get(playlist_id, [])
+        return {'total': len(tracks), 'items': [{'item': {'id': track}} for track in tracks[offset:offset + limit]]}
 
     def current_user_saved_albums_add(self, albums):
         self.saved.append(list(albums))
@@ -246,7 +252,8 @@ class AddItemsErrorHandlingTest(unittest.TestCase):
     def run_section(self, spotify, items, key_prefix='like'):
         importer = make_importer(spotify, self.tmp.name)
         not_imported = []
-        importer._add_items_to_spotify(items, not_imported, lambda imp, ids: spotify.saved.extend(ids), key_prefix=key_prefix)
+        importer._add_items_to_spotify(items, not_imported, lambda imp, ids, keys: spotify.saved.extend(ids),
+                                       key_prefix=key_prefix)
         return importer, not_imported
 
     def test_server_error_does_not_mark_item_done(self):
@@ -337,7 +344,7 @@ class EndpointBatchLimitTest(unittest.TestCase):
 
     def test_albums_are_saved_in_batches_of_at_most_40(self):
         albums = [ya_album(f'Album {i}', ['Band'], 10, id=i) for i in range(45)]
-        results = [[sp_album(f'Album {i}', ['Band'], 10, f'sp{i}')] for i in range(45)]
+        results = {f'Band Album {i}': [sp_album(f'Album {i}', ['Band'], 10, f'sp{i}')] for i in range(45)}
         spotify = FakeSpotify(results)
         importer = make_importer(spotify, self.tmp.name, chunk=60, yandex=FakeYandex(albums=albums))
         importer.import_albums()
@@ -345,7 +352,7 @@ class EndpointBatchLimitTest(unittest.TestCase):
 
     def test_tracks_are_saved_in_batches_of_at_most_40(self):
         tracks = [ya_track(f'Song {i}', ['Band'], 100_000, id=i) for i in range(60)]
-        results = [[sp_track(f'Song {i}', ['Band'], 100_000, f'sp{i}')] for i in range(60)]
+        results = {f'Band Song {i}': [sp_track(f'Song {i}', ['Band'], 100_000, f'sp{i}')] for i in range(60)}
         spotify = FakeSpotify(results)
         importer = make_importer(spotify, self.tmp.name, chunk=60, yandex=FakeYandex(tracks=tracks))
         importer.import_likes()

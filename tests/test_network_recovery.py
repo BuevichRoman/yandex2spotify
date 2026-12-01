@@ -4,13 +4,16 @@ import tempfile
 import unittest
 from collections import Counter
 from contextlib import ExitStack
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import requests
 from yandex_music.exceptions import BadRequestError, NotFoundError, TimedOutError, UnauthorizedError
 
 import importer
-from tests.test_importer import FakeSpotify, FakeYandex, make_importer, sp_track, ya_playlist, ya_track
+from tests.test_importer import (
+    FakeSpotify, FakeYandex, make_importer, sp_album, sp_track, ya_album, ya_artists, ya_playlist, ya_track,
+)
 
 ACCOUNT = {'result': {'account': {'uid': 123, 'login': 'test',
                                 'now': '2026-11-05T13:00:00+03:00', 'serviceAvailable': True}}}
@@ -56,6 +59,7 @@ class SpotifyPayloadTest(unittest.TestCase):
 
     def test_yandex_playlist_import_uses_correct_http_payload(self):
         client = self.make_client()
+        self.transport.side_effect = [response({'total': 0}), response({'snapshot_id': 'saved'})]
         client.me = lambda: {'id': 'user'}
         client.search = lambda *a, **kw: {'tracks': {'items': [
             sp_track('Song', ['Band'], 100000, self.TRACK_ID),
@@ -80,6 +84,46 @@ class SpotifyPayloadTest(unittest.TestCase):
                 json.dump([{'artist': 'Band', 'track': 'Song'}], f)
             make_importer(client, tmp).import_from_json(path)
             self.assert_payload()
+
+    def test_library_cli_uses_current_spotify_endpoints_for_all_sections(self):
+        client = self.make_client()
+        track = ya_track('Song', ['Band'])
+        source = FakeYandex(tracks=[track], playlists=[ya_playlist(7, 'Mix', [track])],
+                            albums=[ya_album('Album', ['Band'], 10)], artists=ya_artists(['Band']))
+        source.me = SimpleNamespace(account=SimpleNamespace(uid=123))
+        searches = {
+            'track': sp_track('Song', ['Band'], 200_000, self.TRACK_ID),
+            'album': sp_album('Album', ['Band'], 10, 'Album123'),
+            'artist': {'id': 'Artist123', 'name': 'Band'},
+        }
+
+        def request(method, url, **kwargs):
+            route = url.removeprefix('https://api.spotify.com/v1/').rstrip('/')
+            if (method, route) == ('GET', 'me'):
+                return response({'id': 'spotify-test'})
+            if (method, route) == ('GET', 'search'):
+                kind = kwargs['params']['type']
+                return response({f'{kind}s': {'items': [searches[kind]]}})
+            if (method, route) == ('PUT', 'me/library'):
+                return response({})
+            if (method, route) == ('POST', 'me/playlists'):
+                return response({'id': self.PLAYLIST_ID}, status=201)
+            if (method, route) == ('POST', f'playlists/{self.PLAYLIST_ID}/items'):
+                return response({'snapshot_id': 'saved'}, status=201)
+            self.fail(f'Unexpected Spotify request {method} {route}')
+
+        self.transport.side_effect = request
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'progress.jsonl')
+            argv = ['-u', 'test', '--id', 'test', '--secret', 'test', '-t', 'test', '-p', path]
+            with patch('importer.SpotifyOAuth'), patch('importer.SpotifyClient', return_value=client), \
+                    patch('importer.create_yandex_client', return_value=source), patch('importer.cache_writable', return_value=True):
+                self.assertEqual(importer.main(argv), 0)
+            progress = importer.Progress(path)
+            self.assertEqual(progress.accounts, ('spotify-test', '123'))
+            self.assertEqual(progress.done, {'like:1', 'pl:7:1', 'album:1', 'artist:1'})
+        writes = [call.kwargs['params']['uris'] for call in self.transport.call_args_list if call.args[0] == 'PUT']
+        self.assertEqual(writes, [f'spotify:track:{self.TRACK_ID}', 'spotify:album:Album123', 'spotify:artist:Artist123'])
 
 
 class YandexRetryTest(unittest.TestCase):
@@ -159,12 +203,11 @@ class ProgressRecoveryTest(unittest.TestCase):
         first = make_importer(sp, self.tmp.name, chunk=2, yandex=ya)
         first.import_playlists()
         progress = importer.Progress(first.progress.path)
-        self.assertEqual(progress.done, {'pl:7:4', 'pl:7:3', 'pl:7:0'})
-        self.assertEqual(first.not_imported['Mix'], ['Band - Song 2', 'Band - Song 1'])
+        self.assertEqual(progress.done, {'pl:7:0', 'pl:7:1'})
+        self.assertEqual(first.not_imported['Playlist: Mix [7]'], ['Band - Song 2', 'Band - Song 3'])
 
         make_importer(sp, self.tmp.name, chunk=2, yandex=ya).import_playlists()
-        self.assertEqual(Counter(t for batch in sp.saved for t in batch),
-                         Counter(['sp0', 'sp1', 'sp2', 'sp3', 'sp4']))
+        self.assertEqual(sp.playlist_contents['pl-1'], ['sp0', 'sp1', 'sp2', 'sp3', 'sp4'])
         self.assertEqual(sp.created_playlists, ['Mix'])
         self.assertEqual(len(importer.Progress(first.progress.path).done), 5)
 

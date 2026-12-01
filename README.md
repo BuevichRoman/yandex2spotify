@@ -2,13 +2,14 @@
 
 > Русский гайд со всеми шагами: [GUIDE.md](GUIDE.md)
 
-Moves your whole Yandex Music library to Spotify: liked tracks (in the original order), playlists with covers, liked albums and followed artists.
+Moves your Yandex Music library to Spotify: liked tracks, playlists with covers, liked albums and followed artists.
 
 A reworked fork of [MarshalX/yandex2spotify](https://github.com/MarshalX/yandex2spotify). What's different:
 
-- **Resumable.** Progress is journaled to `progress.jsonl` after every confirmed write. Spotify's daily quota for development-mode apps (~700 tracks/day) stops the run with the exact time to come back; run the same command again and it continues where it left off. Playlists are not duplicated, covers are retried if the upload failed.
-- **Verified matching.** Instead of taking the first search result, tracks are checked by duration (±3 s) and artist name, albums by track count — karaoke versions, covers and live recordings don't sneak in. Anything that doesn't verify goes to the not-found report (which is cumulative across runs).
-- **No silent data loss.** Transient Spotify errors don't mark items as done; auth errors (401/403) abort the run instead of failing 3 000 times.
+- **Resumable library import.** Confirmed writes are recorded in `progress.jsonl`. A long or unknown Spotify rate limit stops the run. The same command can resume with the same journal. If Spotify's response to a playlist append is lost, the next run checks the playlist before sending more tracks.
+- **Matching.** Yandex tracks and albums need a matching title plus an artist match or a matching duration (±3 s) or track count, respectively. Artist subscriptions and JSON entries use the first search result. Review the final report for unmatched items.
+- **Playlist order.** New playlists follow the Yandex playlist order and retain repeated tracks. Playlists created by older releases keep their previous import order. Covers are converted to JPEG within Spotify's upload limit.
+- **Errors and reporting.** Temporary Spotify failures leave items available for retry. Authorization errors (401/403) stop the run, and recoverable partial failures return exit code 1. Spotify rate limits that stop the run return exit code 2.
 - **Spotify request limits per endpoint** (library saves and artist follows 40, playlist items 100) are respected regardless of `--chunk`.
 - **Yandex network retries.** Requests use a 15-second timeout and retry network failures up to five times with pauses of 1, 2, 4, 8 and 16 seconds, including during initialization. Invalid requests, missing resources and authorization errors are not retried. If retries are exhausted, run the same command with the same progress journal after the connection recovers.
 - **Credentials from `.env` or environment variables**, so you can keep tokens out of command arguments.
@@ -49,26 +50,31 @@ To use a file, copy [`.env.example`](.env.example) to `.env` in the directory wh
 
 On the first run a browser opens with Spotify's consent screen. After *Agree* you are redirected to `open.spotify.com/?code=…` — copy that URL right away (the web player may strip it after loading) and paste it into the terminal prompt.
 
-When the daily quota is hit you'll see:
+You can also register a [loopback redirect URI](https://developer.spotify.com/documentation/web-api/concepts/redirect_uri) such as `http://127.0.0.1:8888/callback` and set `SPOTIFY_REDIRECT_URI` in `.env` or pass `--redirect-uri` with that exact value. Spotipy can then receive the authorization code locally.
+
+When a rate limit stops the import and Spotify provides a valid delay, the log includes the earliest retry time:
 
 ```
-Spotify выдал лимит: ждать 86400 с (~24.0 ч)
+Spotify выдал лимит: ждать 86400 с
 Возвращаться после 2026-09-13 14:07:41
-Прогресс сохранён в progress.jsonl — запусти ту же команду снова
+Подтверждённые операции сохранены в журнале progress.jsonl.
 ```
 
-Run the same command after that time. The not-found report is printed at the end of every run and includes items from previous runs.
+Spotify's [rate limits](https://developer.spotify.com/documentation/web-api/concepts/rate-limits) vary by app and endpoint. Run the same command after the reported time. Use one journal per Yandex and Spotify account pair. On the first run with this version, an older journal is associated with the accounts currently in use, so resume with the original pair. Run one importer per journal and leave playlist edits until the import ends.
+
+Spotify playlists created by the script are public. If the connection drops while creating a playlist, check Spotify for it before rerunning. JSON import creates a new playlist when tracks match, prints its URL, and has no progress journal.
 
 ### Options
 
 | Flag | Meaning |
 |---|---|
 | `-i likes playlists albums artists` | Skip sections (any subset) |
-| `-p FILE` | Progress journal path (default `progress.jsonl`) — use one per account |
+| `-p FILE` | Progress journal path (default `progress.jsonl`) — use one per account pair |
 | `--start-after "Artist - Title"` | Skip everything up to and including this item |
 | `-c N` | Batch size for save requests, 1–100 (capped at 40 for library requests and 100 for playlist items) |
 | `-S` | Don't retry a multi-artist track with only the first artist |
 | `-T SEC` | Spotify request timeout |
+| `--redirect-uri URI` | Exact redirect URI registered with the Spotify app |
 | `-j FILE` | Import from a JSON list `[{"artist": "...", "track": "..."}]` into a new playlist |
 
 ### Tests

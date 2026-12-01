@@ -5,9 +5,14 @@ import json
 import argparse
 import logging
 from base64 import b64encode
+from io import BytesIO
+from tempfile import TemporaryDirectory
 from time import sleep
 from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
+from math import ceil, isfinite
 from pathlib import Path
+from unicodedata import normalize
 
 import spotipy
 from PIL import Image
@@ -20,18 +25,15 @@ from yandex_music.utils.request import Request
 
 REDIRECT_URI = 'https://open.spotify.com'
 MAX_REQUEST_RETRIES = 5
-# 429 с Retry-After больше этого значения = суточная блокировка Development Mode,
-# ждать её в цикле бессмысленно — выходим, прогресс уже в журнале
 MAX_RATE_LIMIT_WAIT = 300
-# 429 исключён намеренно: пусть urllib3 его НЕ перехватывает, иначе spotipy
-# отдаёт исключение без заголовка Retry-After и понять длительность блокировки
-# уже невозможно. 5xx по-прежнему ретраятся штатно.
 RETRY_STATUS_FORCELIST = (500, 502, 503, 504)
 # Разница длительности, при которой считаем, что это та же запись (не live/karaoke/cover)
 MATCH_DURATION_TOLERANCE_MS = 3000
 # Maximum items per Spotify request.
 MAX_IDS_LIBRARY = 40
 MAX_IDS_PLAYLIST_ADD = 100
+MAX_COVER_BYTES = 256_000
+MAX_SEARCH_LENGTH = 100
 
 logging.basicConfig(
     level=logging.INFO,
@@ -41,6 +43,23 @@ logger = logging.getLogger(__name__)
 
 
 class SpotifyClient(spotipy.Spotify):
+    default_retry_codes = RETRY_STATUS_FORCELIST
+
+    def _build_session(self):
+        super()._build_session()
+        for adapter in self._session.adapters.values():
+            adapter.max_retries = adapter.max_retries.new(
+                # POST may already have created a playlist or appended tracks.
+                allowed_methods=frozenset({'GET', 'PUT', 'DELETE'}),
+                # urllib3 otherwise retries 429 even outside status_forcelist.
+                respect_retry_after_header=False,
+                status_forcelist=tuple(status for status in adapter.max_retries.status_forcelist if status != 429),
+                # Let Spotipy see the final HTTP status instead of converting
+                # urllib3's exhausted status retries into a synthetic 429.
+                raise_on_status=False,
+                other=0,
+            )
+
     def playlist_add_items(self, playlist_id, items, position=None):
         # Spotipy 2.26 sends a bare array to /items; Spotify requires {"uris": [...]}.
         playlist_id = self._get_id('playlist', playlist_id)
@@ -78,32 +97,55 @@ class Progress:
         self.path = path
         self.done = set()
         self.playlists = {}
+        self.ordered_playlists = set()
+        self.pending_batches = {}
+        self.playlist_counts = {}
+        self.accounts = None
         # key -> label: чего в Spotify нет; хранится, чтобы итоговый отчёт был полным после resume
         self.not_found = {}
 
         if os.path.exists(path):
-            with open(path, 'r', encoding='UTF-8') as f:
+            with open(path, 'rb') as f:
                 for line in f:
                     line = line.strip()
                     if not line:
                         continue
                     try:
                         rec = json.loads(line)
-                    except json.JSONDecodeError:
+                    except (json.JSONDecodeError, UnicodeDecodeError):
                         continue
-                    if rec.get('t') == 'item':
+                    if not isinstance(rec, dict):
+                        continue
+                    if rec.get('t') == 'item' and isinstance(rec.get('k'), str):
                         self.done.add(rec['k'])
-                        if rec.get('nf') is not None:
+                        if isinstance(rec.get('nf'), str):
                             self.not_found[rec['k']] = rec['nf']
-                    elif rec.get('t') == 'playlist':
-                        self.playlists[str(rec['kind'])] = rec['id']
+                    elif rec.get('t') == 'playlist' and isinstance(rec.get('kind'), (str, int)) and isinstance(rec.get('id'), str):
+                        self._remember_playlist(rec)
+                    elif rec.get('t') == 'accounts' and all(isinstance(rec.get(name), str) for name in ('spotify', 'yandex')):
+                        self.accounts = (rec['spotify'], rec['yandex'])
+                    elif rec.get('t') in ('playlist_batch', 'playlist_batch_result'):
+                        self._remember_playlist_batch(rec)
             logger.info(f'Progress loaded: {len(self.done)} items, {len(self.playlists)} playlists')
 
     def _append(self, rec):
-        with open(self.path, 'a', encoding='UTF-8') as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + '\n')
+        with open(self.path, 'a+b') as f:
+            delimiter = b''
+            if f.tell():
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b'\n':
+                    delimiter = b'\n'
+            f.write(delimiter + (json.dumps(rec, ensure_ascii=False) + '\n').encode('utf-8'))
             f.flush()
             os.fsync(f.fileno())
+
+    def bind(self, spotify_id, yandex_id):
+        accounts = (str(spotify_id), str(yandex_id))
+        if self.accounts is None:
+            self._append({'t': 'accounts', 'spotify': accounts[0], 'yandex': accounts[1]})
+            self.accounts = accounts
+        elif self.accounts != accounts:
+            raise ValueError(f'The progress journal {self.path} belongs to different accounts. Use -p with another journal.')
 
     def is_done(self, key):
         return key is not None and key in self.done
@@ -111,19 +153,55 @@ class Progress:
     def mark(self, key, not_found=None):
         if key is None or key in self.done:
             return
-        self.done.add(key)
         rec = {'t': 'item', 'k': key}
         if not_found is not None:
-            self.not_found[key] = not_found
             rec['nf'] = not_found
         self._append(rec)
+        self.done.add(key)
+        if not_found is not None:
+            self.not_found[key] = not_found
 
     def playlist_id(self, kind):
         return self.playlists.get(str(kind))
 
+    def _remember_playlist(self, rec):
+        kind = str(rec['kind'])
+        self.playlists[kind] = rec['id']
+        if rec.get('ordered'):
+            self.ordered_playlists.add(kind)
+        else:
+            self.ordered_playlists.discard(kind)
+
     def set_playlist(self, kind, spotify_id):
-        self.playlists[str(kind)] = spotify_id
-        self._append({'t': 'playlist', 'kind': str(kind), 'id': spotify_id})
+        rec = {'t': 'playlist', 'kind': str(kind), 'id': spotify_id, 'ordered': True}
+        self._append(rec)
+        self._remember_playlist(rec)
+
+    def _remember_playlist_batch(self, rec):
+        kind = rec.get('kind')
+        if not isinstance(kind, str):
+            return
+        if rec['t'] == 'playlist_batch':
+            keys, ids, offset = rec.get('keys'), rec.get('ids'), rec.get('offset')
+            if (isinstance(offset, int) and offset >= 0 and isinstance(keys, list) and isinstance(ids, list) and ids
+                    and len(keys) == len(ids) and all(key is None or isinstance(key, str) for key in keys)
+                    and all(isinstance(item_id, str) for item_id in ids)):
+                self.pending_batches[kind] = rec
+        else:
+            batch = self.pending_batches.pop(kind, None)
+            if batch and rec.get('saved') is True:
+                self.playlist_counts[kind] = batch['offset'] + len(batch['ids'])
+                self.done.update(key for key in batch['keys'] if key is not None)
+
+    def begin_playlist_batch(self, kind, ids, keys, offset):
+        rec = {'t': 'playlist_batch', 'kind': kind, 'ids': ids, 'keys': keys, 'offset': offset}
+        self._append(rec)
+        self._remember_playlist_batch(rec)
+
+    def finish_playlist_batch(self, kind, *, saved):
+        rec = {'t': 'playlist_batch_result', 'kind': kind, 'saved': saved}
+        self._append(rec)
+        self._remember_playlist_batch(rec)
 
 
 def label_key(text):
@@ -134,8 +212,8 @@ def label_key(text):
 def _names_overlap(yandex_artists, spotify_artists):
     """Совпадение имён точное, либо подстрокой для случаев вида "KINO (Кино)".
     Подстрока только от 3 символов — иначе "Ю" совпадёт с любой Юлией."""
-    ya = [label_key(a.name) for a in yandex_artists]
-    sp = [label_key(a['name']) for a in spotify_artists]
+    ya = [label_key(a.name) for a in yandex_artists if a is not None]
+    sp = [label_key(a.get('name')) for a in spotify_artists if isinstance(a, dict)]
     for y in ya:
         for s in sp:
             if not y or not s:
@@ -147,38 +225,55 @@ def _names_overlap(yandex_artists, spotify_artists):
     return False
 
 
+def title_key(title):
+    text = normalize('NFKC', label_key(title))
+    return re.sub(r'[\W_]+', ' ', text).strip() or text
+
+
+def title_with_version(item):
+    version = getattr(item, 'version', None)
+    if item.title and version and not title_key(item.title).endswith(' ' + title_key(version)):
+        return f'{item.title} - {version}'
+    return item.title
+
+
 def pick_match(item, candidates):
     """Выбрать из результатов поиска Spotify тот, что реально соответствует объекту Яндекса.
 
-    Треки: длительность ±3с и/или совпадение артиста, название — только как tie-breaker.
+    Треки: название и хотя бы один сигнал — длительность ±3с или совпадение артиста.
     Альбомы: то же, но вместо длительности — число треков (у Spotify нет duration у альбома).
     Одного названия недостаточно — так отсеиваются караоке/каверы/live-версии/трибьюты.
     Строки (JSON) и артисты — без проверки, берётся первый результат.
     """
-    if not candidates:
-        return None
-
+    candidates = [candidate for candidate in candidates if isinstance(candidate, dict) and candidate.get('id')]
     if isinstance(item, (str, Artist)):
-        return candidates[0]['id']
+        return candidates[0]['id'] if candidates else None
 
     def size_matches(cand):
         if isinstance(item, Album):
             return item.track_count is not None and cand.get('total_tracks') == item.track_count
-        return item.duration_ms is not None and abs(cand['duration_ms'] - item.duration_ms) <= MATCH_DURATION_TOLERANCE_MS
+        duration = cand.get('duration_ms')
+        return (item.duration_ms is not None and isinstance(duration, (int, float))
+                and abs(duration - item.duration_ms) <= MATCH_DURATION_TOLERANCE_MS)
 
-    best_id, best_score = None, 0
+    title = title_key(item.title)
+    versioned_title = title_with_version(item)
+    versioned_key = title_key(versioned_title)
+    best_id, best_score = None, (0, False, False)
     for cand in candidates:
-        score = 0
-        if size_matches(cand):
-            score += 2
-        if _names_overlap(item.artists, cand['artists']):
-            score += 2
-        if label_key(item.title) == label_key(cand['name']):
-            score += 1
+        candidate_title = title_key(cand.get('name'))
+        if not candidate_title or candidate_title not in (title, versioned_key):
+            continue
+        signals = int(size_matches(cand)) + int(_names_overlap(item.artists or [], cand.get('artists') or []))
+        if not signals:
+            continue
+        has_version = candidate_title == versioned_key and versioned_key != title
+        exact = versioned_title if has_version else item.title
+        score = (signals, has_version, label_key(exact) == label_key(cand.get('name')))
         if score > best_score:
             best_id, best_score = cand['id'], score
 
-    return best_id if best_score >= 2 else None
+    return best_id
 
 
 def chunks(lst, n):
@@ -201,47 +296,57 @@ def cache_writable(path):
 
 
 def encode_file_base64_jpeg(filename):
-    img = Image.open(filename)
-    if img.format != 'JPEG':
-        img.convert('RGB').save(filename, 'JPEG')
+    raw = Path(filename).read_bytes()
+    with Image.open(BytesIO(raw)) as image:
+        image.load()
+        if image.format == 'JPEG' and len(raw) * 4 <= MAX_COVER_BYTES * 3:
+            return b64encode(raw)
+        image.thumbnail((400, 400))
+        with image.convert('RGB') as rgb:
+            for quality in (85, 70, 55, 40):
+                with BytesIO() as output:
+                    rgb.save(output, 'JPEG', quality=quality, optimize=True)
+                    encoded = b64encode(output.getvalue())
+                if len(encoded) <= MAX_COVER_BYTES:
+                    return encoded
+    raise ValueError('Playlist cover exceeds the Spotify size limit.')
 
-    with open(filename, 'rb') as f:
-        return b64encode(f.read())
+
+def retry_after_seconds(headers):
+    raw = (headers or {}).get('retry-after')
+    if raw is None:
+        raw = (headers or {}).get('Retry-After')
+    try:
+        delay = int(raw)
+        return delay if delay >= 0 else None
+    except (TypeError, ValueError):
+        if not isinstance(raw, str):
+            return None
+        try:
+            date = parsedate_to_datetime(raw)
+            return max(0, ceil(date.timestamp() - datetime.now().timestamp()))
+        except (ValueError, OverflowError, OSError):
+            return None
 
 
-def handle_spotify_exception(func):
+def handle_spotify_exception(func, *, retry_timeouts=True):
     def wrapper(*args, **kwargs):
-        retry = 1
-        while True:
+        for attempt in range(MAX_REQUEST_RETRIES + 1):
             try:
                 return func(*args, **kwargs)
             except SpotifyException as exception:
                 if exception.http_status != 429:
-                    raise exception
-
-                headers = exception.headers or {}
-                raw = headers.get('retry-after') or headers.get('Retry-After')
-
-                if raw is None:
-                    # заголовка нет — длительность неизвестна, крутиться вслепую нельзя
-                    raise RateLimitExceeded(None)
-
-                retry_after = int(float(raw))
-
-                if retry_after > MAX_RATE_LIMIT_WAIT:
-                    raise RateLimitExceeded(retry_after)
+                    raise
+                retry_after = retry_after_seconds(exception.headers)
+                if retry_after is None or retry_after > MAX_RATE_LIMIT_WAIT or attempt == MAX_REQUEST_RETRIES:
+                    raise RateLimitExceeded(retry_after) from exception
 
                 logger.info(f'Rate limited, sleeping {retry_after} s...')
                 sleep(retry_after + 1)
-            except ReadTimeout as exception:
-                logger.info(f'Read timed out. Retrying #{retry}...')
-
-                if retry > MAX_REQUEST_RETRIES:
-                    logger.info('Max retries reached.')
-                    raise exception
-
-                logger.info('Trying again...')
-                retry += 1
+            except ReadTimeout:
+                if not retry_timeouts or attempt == MAX_REQUEST_RETRIES:
+                    raise
+                logger.info(f'Read timed out. Retrying #{attempt + 1}...')
 
     return wrapper
 
@@ -249,7 +354,10 @@ def handle_spotify_exception(func):
 class RateLimitExceeded(Exception):
     def __init__(self, retry_after):
         self.retry_after = retry_after
-        self.resume_at = datetime.now() + timedelta(seconds=retry_after) if retry_after else None
+        try:
+            self.resume_at = datetime.now() + timedelta(seconds=retry_after) if retry_after is not None else None
+        except OverflowError:
+            self.resume_at = None
         super().__init__(f'Rate limit: retry after {retry_after} s')
 
 
@@ -274,7 +382,7 @@ class Importer:
         }
 
         for item in ignore_list:
-            del self._importing_items[item]
+            self._importing_items.pop(item, None)
 
         self._strict_search = strict_search
 
@@ -283,13 +391,17 @@ class Importer:
         logger.info(f'Chunk size: {self.chunk_size}')
 
         self.not_imported = {}
+        self.has_retryable_failures = False
 
     def _item_label(self, item):
+        if item is None:
+            return 'Unavailable source item (missing Yandex metadata)'
         if isinstance(item, str):
             return item
         if isinstance(item, Artist):
             return item.name
-        return f'{", ".join([artist.name for artist in item.artists])} - {item.title}'
+        names = ', '.join(artist.name for artist in (item.artists or []) if artist and artist.name)
+        return f'{names} - {item.title}' if names else (item.title or f'Yandex item {item.id}')
 
     def _apply_start_after(self, items):
         """Отрезать всё до маркера включительно. Срабатывает один раз."""
@@ -316,83 +428,88 @@ class Importer:
         else:
             type_ = item.__class__.__name__.casefold()
             item_name = self._item_label(item)
-            artists = item.artists if not isinstance(item, Artist) else []  # Artists for Yandex items
+            artists = [] if isinstance(item, Artist) else [artist for artist in (item.artists or []) if artist and artist.name]
+            query = item.name if isinstance(item, Artist) else f'{", ".join(a.name for a in artists)} {title_with_version(item) or ""}'
 
-            # A workaround for when track name is too long (100+ characters) there is an exception happening
-            # because spotify API can not process it.
-            if len(item_name) > 100:
-                item_name = item_name[:100]
-                logger.info('Name too long... Trimming to 100 characters. May affect search accuracy')
-
-            query = item_name.replace('- ', '')
+        def find(query):
+            query = query.strip()[:MAX_SEARCH_LENGTH]
+            if not query:
+                return None
+            logger.info(f'Searching "{query}"...')
+            found = handle_spotify_exception(self.spotify_client.search)(query, type=type_)
+            return pick_match(item, (found.get(f'{type_}s') or {}).get('items') or [])
 
         logger.info(f'Importing {type_}: {item_name}...')
-        logger.info(f'Searching "{query}"...')
-        found_items = handle_spotify_exception(self.spotify_client.search)(query, type=type_)[f'{type_}s']['items']
-        spotify_id = pick_match(item, found_items)
+        spotify_id = find(query or '')
 
         # ничего подходящего среди результатов — пробуем без второстепенных артистов
         if spotify_id is None and not self._strict_search and not isinstance(item, Artist) and len(artists) > 1:
-            query = f'{artists[0].name} {item.title}'
-            logger.info(f'Searching "{query}"...')
-            found_items = handle_spotify_exception(self.spotify_client.search)(query, type=type_)[f'{type_}s']['items']
-            spotify_id = pick_match(item, found_items)
+            spotify_id = find(f'{artists[0].name} {title_with_version(item) or ""}')
 
         if spotify_id is None:
             raise NotFoundException(item_name)
 
         return spotify_id
 
-    def _add_items_to_spotify(self, items, not_imported_section, save_items_callback, key_prefix=None, max_ids=MAX_IDS_LIBRARY):
+    def _add_items_to_spotify(self, items, not_imported_section, save_items_callback, key_prefix,
+                              max_ids=MAX_IDS_LIBRARY, playlist_order=None):
         buffer = []
         skipped = 0
         saved = 0
         chunk_size = min(self.chunk_size, max_ids)
 
-        items.reverse()
-
-        if self._start_after:
-            items = self._apply_start_after(items)
+        if not playlist_order:
+            items = items[::-1]
+        skip_through = len(items) - len(self._apply_start_after(items)) if self._start_after else 0
+        occurrences = {}
 
         def flush():
             nonlocal saved
             if not buffer:
-                return
+                return True
             try:
-                save_items_callback(self, [spotify_id for spotify_id, _, _ in buffer])
+                ids = [spotify_id for spotify_id, _, _ in buffer]
+                keys = [key for _, key, _ in buffer]
+                save_items_callback(self, ids, keys)
             except SpotifyException as exception:
-                if exception.http_status in (401, 403):
+                if exception.http_status in (401, 403) or (playlist_order is not None and exception.http_status not in (400, 404)):
                     raise
                 # батч не записался — сбрасываем его целиком без отметки, иначе он будет
                 # расти и падать на каждом следующем треке; повторим при следующем запуске
                 logger.warning(f'Batch of {len(buffer)} not saved (Spotify {exception.http_status}: {exception.msg}) — will retry next run')
+                self.has_retryable_failures = True
                 not_imported_section.extend(label for _, _, label in buffer)
                 buffer.clear()
-                return
+                return False
             # отмечаем только после подтверждённой записи в Spotify
-            for _, done_key, _ in buffer:
-                self.progress.mark(done_key)
+            if playlist_order is None:
+                for key in keys:
+                    self.progress.mark(key)
             saved += len(buffer)
             buffer.clear()
+            return True
 
-        for item in items:
+        for index, item in enumerate(items):
             key = None
-            if key_prefix and not isinstance(item, str) and getattr(item, 'id', None) is not None:
+            if getattr(item, 'id', None) is not None:
                 key = f'{key_prefix}:{item.id}'
-                if self.progress.is_done(key):
-                    skipped += 1
-                    if key in self.progress.not_found:
-                        not_imported_section.append(self.progress.not_found[key])
-                    continue
+                if playlist_order:
+                    occurrences[key] = occurrences.get(key, 0) + 1
+                    if occurrences[key] > 1:
+                        key = f'{key}:{occurrences[key]}'
+            if index < skip_through:
+                continue
+            if item is None:
+                not_imported_section.append(self._item_label(item))
+                continue
+            if self.progress.is_done(key):
+                skipped += 1
+                if key in self.progress.not_found:
+                    not_imported_section.append(self.progress.not_found[key])
+                continue
 
             try:
                 spotify_id = self._import_item(item)
-                buffer.append((spotify_id, key, self._item_label(item)))
-                logger.info('OK')
-
-                if len(buffer) >= chunk_size:
-                    flush()
-
             except NotFoundException as exception:
                 not_imported_section.append(exception.item_name)
                 # не искать снова то, чего в Spotify нет; название — для итогового отчёта
@@ -403,8 +520,16 @@ class Importer:
                 if exception.http_status in (401, 403):
                     raise
                 # прочее (5xx после ретраев, 400) — НЕ помечаем, повторим при следующем запуске
+                self.has_retryable_failures = True
                 not_imported_section.append(self._item_label(item))
                 logger.warning(f'NO (Spotify {exception.http_status}: {exception.msg}) — will retry next run')
+                if playlist_order is not None:
+                    break
+            else:
+                buffer.append((spotify_id, key, self._item_label(item)))
+                logger.info('OK')
+                if len(buffer) >= chunk_size and not flush() and playlist_order is not None:
+                    break
 
         flush()
 
@@ -419,57 +544,129 @@ class Importer:
         self.not_imported['Likes'] = []
 
         likes_tracks = self.yandex_client.users_likes_tracks().tracks
-        tracks = self.yandex_client.tracks([f'{track.id}:{track.album_id}' for track in likes_tracks if track.album_id])
+        ids = [f'{track.id}:{track.album_id}' if track.album_id else str(track.id) for track in likes_tracks]
+        tracks = self.yandex_client.tracks(ids) if ids else []
         logger.info('Importing liked tracks...')
 
-        def save_tracks_callback(importer, spotify_tracks):
+        def save_tracks_callback(importer, spotify_tracks, _keys):
             logger.info(f'Saving {len(spotify_tracks)} tracks...')
             handle_spotify_exception(importer.spotify_client.current_user_saved_tracks_add)(spotify_tracks)
             logger.info('OK')
 
         self._add_items_to_spotify(tracks, self.not_imported['Likes'], save_tracks_callback, key_prefix='like')
 
+    def _recover_playlist_batch(self, kind, playlist_id):
+        batch = self.progress.pending_batches.get(kind)
+        if batch is None:
+            return
+
+        get_page = handle_spotify_exception(self.spotify_client.playlist_items)
+        offset, ids = batch['offset'], batch['ids']
+        for expected in chunks(ids, 50):
+            page = get_page(playlist_id, offset=offset, limit=len(expected))
+            if offset == batch['offset'] and page['total'] == offset:
+                self.progress.finish_playlist_batch(kind, saved=False)
+                return
+            if page['total'] != batch['offset'] + len(ids) or len(page['items']) != len(expected):
+                break
+            for entry, item_id in zip(page['items'], expected):
+                item = (entry or {}).get('item') or (entry or {}).get('track') or {}
+                if item_id not in (item.get('id'), (item.get('linked_from') or {}).get('id')):
+                    break
+            else:
+                offset += len(expected)
+                continue
+            break
+        else:
+            self.progress.finish_playlist_batch(kind, saved=True)
+            logger.info(f'Confirmed the previous batch in Spotify playlist {playlist_id}')
+            return
+
+        raise ValueError(f'Cannot verify the last batch in https://open.spotify.com/playlist/{playlist_id}. '
+                         'Keep the journal and check the playlist for edits before resuming.')
+
+    def _save_playlist_batch(self, kind, playlist_id, tracks, keys, offset):
+        self.progress.begin_playlist_batch(kind, tracks, keys, offset)
+        try:
+            handle_spotify_exception(self.spotify_client.playlist_add_items,
+                                     retry_timeouts=False)(playlist_id, tracks)
+        except RateLimitExceeded:
+            self.progress.finish_playlist_batch(kind, saved=False)
+            raise
+        except SpotifyException as error:
+            if error.http_status in (400, 401, 403, 404):
+                self.progress.finish_playlist_batch(kind, saved=False)
+            raise
+        self.progress.finish_playlist_batch(kind, saved=True)
+
     def import_playlists(self):
         playlists = self.yandex_client.users_playlists_list()
         for playlist in playlists:
-            spotify_playlist_id = self.progress.playlist_id(playlist.kind)
+            kind = str(playlist.kind)
+            spotify_playlist_id = self.progress.playlist_id(kind)
+            offset = None if spotify_playlist_id else 0
 
             if spotify_playlist_id:
                 logger.info(f'Reusing already created playlist {playlist.title}')
             else:
-                spotify_playlist = handle_spotify_exception(self.spotify_client.current_user_playlist_create)(playlist.title)
+                spotify_playlist = handle_spotify_exception(self.spotify_client.current_user_playlist_create,
+                                                           retry_timeouts=False)(playlist.title)
                 spotify_playlist_id = spotify_playlist['id']
-                self.progress.set_playlist(playlist.kind, spotify_playlist_id)
+                self.progress.set_playlist(kind, spotify_playlist_id)
+
+            ordered = kind in self.progress.ordered_playlists
+            self._recover_playlist_batch(kind, spotify_playlist_id)
 
             # обложка журналируется отдельно: если её загрузка упала, плейлист уже есть
             # и при повторном запуске не задублируется, а обложку догрузим
             cover_key = f'cover:{playlist.kind}'
             if playlist.cover and playlist.cover.type == 'pic' and not self.progress.is_done(cover_key):
-                filename = f'{playlist.kind}-cover'
-                playlist.cover.download(filename, size='400x400')
-
-                handle_spotify_exception(self.spotify_client.playlist_upload_cover_image)(spotify_playlist_id, encode_file_base64_jpeg(filename))
-                self.progress.mark(cover_key)
+                try:
+                    with TemporaryDirectory() as workdir:
+                        filename = str(Path(workdir) / 'cover')
+                        playlist.cover.download(filename, size='400x400')
+                        image = encode_file_base64_jpeg(filename)
+                    handle_spotify_exception(self.spotify_client.playlist_upload_cover_image)(spotify_playlist_id, image)
+                except SpotifyException as error:
+                    if error.http_status not in (400, 404, 413):
+                        raise
+                    self.has_retryable_failures = True
+                    logger.warning(f'Spotify rejected the cover for {playlist.title}: {error}')
+                except (NotFoundError, OSError, ValueError) as error:
+                    self.has_retryable_failures = True
+                    logger.warning(f'Cannot use cover for {playlist.title}: {error}')
+                else:
+                    self.progress.mark(cover_key)
 
             logger.info(f'Importing playlist {playlist.title}...')
 
-            self.not_imported[playlist.title] = []
+            unimported = self.not_imported.setdefault(f'Playlist: {playlist.title} [{playlist.kind}]', [])
 
             playlist_tracks = playlist.fetch_tracks()
             if not playlist.collective:
                 tracks = [track.track for track in playlist_tracks]
             elif playlist.collective and playlist_tracks:
-                tracks = self.yandex_client.tracks([track.track_id for track in playlist_tracks])
+                fetched = self.yandex_client.tracks([track.track_id for track in playlist_tracks])
+                tracks_by_id = {str(track.id): track for track in fetched}
+                tracks = [tracks_by_id.get(str(track.id)) for track in playlist_tracks]
             else:
                 tracks = []
 
-            def save_tracks_callback(importer, spotify_tracks):
+            def save_tracks_callback(importer, spotify_tracks, keys):
+                nonlocal offset
+                if offset is None:
+                    page = handle_spotify_exception(self.spotify_client.playlist_items)(spotify_playlist_id, limit=1)
+                    offset = page['total']
+                    if ordered and offset != self.progress.playlist_counts.get(kind, 0):
+                        raise ValueError(f'Spotify playlist {spotify_playlist_id} changed since the last run. '
+                                         'Restore its imported tracks before appending more.')
                 logger.info(f'Saving {len(spotify_tracks)} tracks in playlist {playlist.title}...')
-                handle_spotify_exception(importer.spotify_client.playlist_add_items)(spotify_playlist_id,
-                                                                                      spotify_tracks)
+                importer._save_playlist_batch(kind, spotify_playlist_id, spotify_tracks, keys, offset)
+                offset += len(spotify_tracks)
                 logger.info('OK')
 
-            self._add_items_to_spotify(tracks, self.not_imported[playlist.title], save_tracks_callback, key_prefix=f'pl:{playlist.kind}', max_ids=MAX_IDS_PLAYLIST_ADD)
+            self._add_items_to_spotify(tracks, unimported, save_tracks_callback, key_prefix=f'pl:{playlist.kind}',
+                                      max_ids=MAX_IDS_PLAYLIST_ADD, playlist_order=ordered)
 
     def import_albums(self):
         self.not_imported['Albums'] = []
@@ -478,7 +675,7 @@ class Importer:
         albums = [album.album for album in likes_albums]
         logger.info('Importing albums...')
 
-        def save_albums_callback(importer, spotify_albums):
+        def save_albums_callback(importer, spotify_albums, _keys):
             logger.info(f'Saving {len(spotify_albums)} albums...')
             handle_spotify_exception(importer.spotify_client.current_user_saved_albums_add)(spotify_albums)
             logger.info('OK')
@@ -492,7 +689,7 @@ class Importer:
         artists = [artist.artist for artist in likes_artists]
         logger.info('Importing artists...')
 
-        def save_artists_callback(importer, spotify_artists):
+        def save_artists_callback(importer, spotify_artists, _keys):
             logger.info(f'Saving {len(spotify_artists)} artists...')
             handle_spotify_exception(importer.spotify_client.user_follow_artists)(spotify_artists)
             logger.info('OK')
@@ -513,15 +710,13 @@ class Importer:
                 logger.info(item)
 
     def import_from_json(self, file_path):
-        with open(file_path, 'r', encoding='UTF-8') as file:
-            tracks = json.load(file)
+        self.import_json_queries(read_json_queries(file_path))
 
+    def import_json_queries(self, queries):
         spotify_tracks = []
         not_imported = []
 
-        for track in tracks:
-            query = f'{track["artist"]} {track["track"]}'
-
+        for query in queries:
             try:
                 spotify_track_id = self._import_item(query)
                 spotify_tracks.append(spotify_track_id)
@@ -529,23 +724,40 @@ class Importer:
             except NotFoundException as exception:
                 not_imported.append(exception.item_name)
                 logger.warning('NO')
-            except SpotifyException:
+            except SpotifyException as exception:
+                if exception.http_status in (401, 403):
+                    raise
+                self.has_retryable_failures = True
                 not_imported.append(query)
-                logger.warning('NO')
+                logger.warning(f'NO (Spotify {exception.http_status}: {exception.msg})')
 
-        # Create a new playlist
-        playlist_name = 'Imported from JSON'
-        playlist = handle_spotify_exception(self.spotify_client.current_user_playlist_create)(playlist_name)
-
-        # Add tracks to the new playlist
-        for chunk in chunks(spotify_tracks, min(self.chunk_size, MAX_IDS_PLAYLIST_ADD)):
-            logger.info(f'Saving {len(chunk)} tracks...')
-            handle_spotify_exception(self.spotify_client.playlist_add_items)(playlist['id'], chunk)
-            logger.info('OK')
+        if spotify_tracks:
+            playlist = handle_spotify_exception(self.spotify_client.current_user_playlist_create,
+                                               retry_timeouts=False)('Imported from JSON')
+            logger.info(f'Created Spotify playlist: https://open.spotify.com/playlist/{playlist["id"]}')
+            for chunk in chunks(spotify_tracks, min(self.chunk_size, MAX_IDS_PLAYLIST_ADD)):
+                logger.info(f'Saving {len(chunk)} tracks...')
+                handle_spotify_exception(self.spotify_client.playlist_add_items,
+                                         retry_timeouts=False)(playlist['id'], chunk)
+                logger.info('OK')
 
         logger.error('Not imported tracks:')
         for track in not_imported:
             logger.info(track)
+
+
+def read_json_queries(file_path):
+    with open(file_path, 'r', encoding='utf-8-sig') as file:
+        tracks = json.load(file)
+    if not isinstance(tracks, list):
+        raise ValueError('The JSON import expects an array of tracks.')
+    queries = []
+    for index, track in enumerate(tracks, start=1):
+        if not isinstance(track, dict) or not all(isinstance(track.get(key), str) and track[key].strip()
+                                                  for key in ('artist', 'track')):
+            raise ValueError(f'JSON entry {index} must have non-empty "artist" and "track" strings.')
+        queries.append(f'{track["artist"].strip()} {track["track"].strip()}')
+    return queries
 
 
 def _read_dotenv():
@@ -568,8 +780,8 @@ def _read_dotenv():
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description='Creates a playlist for user')
-    parser.add_argument('-u', '-s', '--spotify', required=True, help='Username at spotify.com')
+    parser = argparse.ArgumentParser(description='Import a Yandex Music library or JSON track list to Spotify')
+    parser.add_argument('-u', '-s', '--spotify', required=True, help='Local name for the Spotify authorization cache')
 
     try:
         defaults = {**_read_dotenv(), **os.environ}
@@ -578,15 +790,17 @@ def build_parser():
     except OSError as error:
         parser.error(f'Cannot read .env: {error.strerror}')
 
-    env_id = defaults.get('SPOTIFY_CLIENT_ID')
-    env_secret = defaults.get('SPOTIFY_CLIENT_SECRET')
-    env_token = defaults.get('YANDEX_TOKEN')
+    env_id = defaults.get('SPOTIFY_CLIENT_ID') or None
+    env_secret = defaults.get('SPOTIFY_CLIENT_SECRET') or None
+    env_token = defaults.get('YANDEX_TOKEN') or None
 
     spotify_oauth = parser.add_argument_group('spotify_oauth')
     spotify_oauth.add_argument('--id', required=env_id is None, default=env_id,
                                help='Client ID of your Spotify app (or SPOTIFY_CLIENT_ID from the environment or .env)')
     spotify_oauth.add_argument('--secret', required=env_secret is None, default=env_secret,
                                help='Client Secret of your Spotify app (or SPOTIFY_CLIENT_SECRET from the environment or .env)')
+    spotify_oauth.add_argument('--redirect-uri', default=defaults.get('SPOTIFY_REDIRECT_URI') or REDIRECT_URI,
+                               help='Redirect URI registered in your Spotify app (or SPOTIFY_REDIRECT_URI)')
 
     parser.add_argument('-t', '--token', default=env_token,
                         help='Token from music.yandex.com account (or YANDEX_TOKEN from the environment or .env)')
@@ -618,60 +832,71 @@ def build_parser():
     return parser
 
 
-if __name__ == '__main__':
-    arguments = build_parser().parse_args()
+def main(argv=None):
+    parser = build_parser()
+    arguments = parser.parse_args(argv)
 
     if not 1 <= arguments.chunk <= MAX_IDS_PLAYLIST_ADD:
-        raise ValueError(f'The -c/--chunk argument must be between 1 and {MAX_IDS_PLAYLIST_ADD}.')
+        parser.error(f'The -c/--chunk argument must be between 1 and {MAX_IDS_PLAYLIST_ADD}.')
+    if not isfinite(arguments.timeout) or arguments.timeout <= 0:
+        parser.error('The -T/--timeout argument must be a positive number.')
+    if not arguments.spotify.strip() or '/' in arguments.spotify or '\\' in arguments.spotify:
+        parser.error('The -u/--spotify argument must be a name without path separators.')
 
-    cache_path = f'.cache-{arguments.spotify}'
-    if not cache_writable(cache_path):
-        logger.error(f'Не могу создать файл авторизации Spotify: {os.path.abspath(cache_path)}')
-        logger.error('Запустите скрипт из папки, куда можно писать (cd в папку со скриптом),')
-        logger.error('и укажите после -u простое слово латиницей, например: -u ivan')
-        sys.exit(1)
+    json_mode = arguments.json_path is not None
 
     try:
+        if not json_mode and not arguments.token:
+            raise ValueError('Either the -t (token) or -j (json_path) argument must be specified.')
+        queries = read_json_queries(arguments.json_path) if json_mode else None
+        cache_path = f'.cache-{arguments.spotify}'
+        if not cache_writable(cache_path):
+            logger.error(f'Не могу создать файл авторизации Spotify: {os.path.abspath(cache_path)}')
+            logger.error('Запустите скрипт из папки, в которую можно записывать файлы.')
+            return 1
+
         auth_manager = SpotifyOAuth(
             client_id=arguments.id,
             client_secret=arguments.secret,
-            redirect_uri=REDIRECT_URI,
+            redirect_uri=arguments.redirect_uri,
             scope='playlist-modify-public, user-library-modify, user-follow-modify, ugc-image-upload',
             username=arguments.spotify,
         )
 
-        if arguments.token is None and arguments.json_path is None:
-            raise ValueError('Either the -t (token) or -j (json_path) argument must be specified.')
+        spotify = SpotifyClient(auth_manager=auth_manager, requests_timeout=arguments.timeout)
+        yandex = None if json_mode else create_yandex_client(arguments.token)
+        progress = None if json_mode else Progress(arguments.progress)
+        run = Importer(spotify, yandex, arguments.ignore, arguments.strict_artists_search,
+                       arguments.chunk, progress, arguments.start_after)
 
-        spotify_client_ = SpotifyClient(auth_manager=auth_manager, requests_timeout=arguments.timeout,
-                                        status_forcelist=RETRY_STATUS_FORCELIST)
-        yandex_client_ = None
-
-        if arguments.token:
-            yandex_client_ = create_yandex_client(arguments.token)
-
-        progress_ = Progress(arguments.progress)
-
-        importer_instance = Importer(spotify_client_, yandex_client_, arguments.ignore, arguments.strict_artists_search, arguments.chunk, progress_, arguments.start_after)
-
-        if arguments.json_path:
-            importer_instance.import_from_json(arguments.json_path)
+        if json_mode:
+            run.import_json_queries(queries)
         else:
-            importer_instance.import_all()
+            progress.bind(run.user, yandex.me.account.uid)
+            run.import_all()
+        return int(run.has_retryable_failures)
     except RateLimitExceeded as e:
         logger.error('=' * 60)
-        if e.retry_after:
-            logger.error(f'Spotify выдал лимит: ждать {e.retry_after} с (~{e.retry_after / 3600:.1f} ч)')
+        if e.resume_at is not None:
+            logger.error(f'Spotify выдал лимит: ждать {e.retry_after} с')
             logger.error(f'Возвращаться после {e.resume_at.strftime("%Y-%m-%d %H:%M:%S")}')
         else:
-            logger.error('Spotify выдал 429 без заголовка Retry-After — длительность неизвестна.')
-            logger.error('Скорее всего суточная блокировка Development Mode, вернись через сутки.')
-        logger.error(f'Прогресс сохранён в {arguments.progress} — запусти ту же команду снова')
+            logger.error('Spotify выдал 429. Длительность ожидания неизвестна.')
+        if json_mode:
+            logger.error('Импорт из JSON не сохраняет журнал. Проверьте, успел ли появиться плейлист в Spotify.')
+        else:
+            logger.error(f'Подтверждённые операции сохранены в журнале {arguments.progress}.')
         logger.error('=' * 60)
-        sys.exit(2)
+        return 2
     except KeyboardInterrupt:
-        logger.warning(f'Прервано. Прогресс сохранён в {arguments.progress}')
-        sys.exit(130)
+        logger.warning('Импорт прерван.')
+        if not json_mode:
+            logger.warning(f'Подтверждённые операции сохранены в журнале {arguments.progress}.')
+        return 130
     except Exception:
         logger.exception('An unexpected error occurred')
-        sys.exit(1)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
