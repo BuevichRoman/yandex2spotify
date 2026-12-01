@@ -6,7 +6,7 @@ Moves your Yandex Music library to Spotify: liked tracks, playlists with covers,
 
 A reworked fork of [MarshalX/yandex2spotify](https://github.com/MarshalX/yandex2spotify). What's different:
 
-- **Resumable library import.** Confirmed writes are recorded in `progress.jsonl`. A long or unknown Spotify rate limit stops the run. The same command can resume with the same journal. If Spotify's response to a playlist append is lost, the next run checks the playlist before sending more tracks.
+- **Resumable imports.** Library writes and JSON search results are recorded in `progress.jsonl`. A long or unknown Spotify rate limit stops the run. The same command can resume with the same journal. If Spotify's response to playlist creation or an append is lost, the next run checks Spotify before writing.
 - **Matching.** Yandex tracks and albums need a matching title plus an artist match or a matching duration (±3 s) or track count, respectively. Artist subscriptions and JSON entries use the first search result. Review the final report for unmatched items.
 - **Playlist order.** New playlists follow the Yandex playlist order and retain repeated tracks. Playlists created by older releases keep their previous import order. Covers are converted to JPEG within Spotify's upload limit.
 - **Errors and reporting.** Temporary Spotify failures leave items available for retry. Authorization errors (401/403) stop the run, and recoverable partial failures return exit code 1. Spotify rate limits that stop the run return exit code 2.
@@ -57,25 +57,34 @@ When a rate limit stops the import and Spotify provides a valid delay, the log i
 ```
 Spotify выдал лимит: ждать 86400 с
 Возвращаться после 2026-09-13 14:07:41
-Подтверждённые операции сохранены в журнале progress.jsonl.
+Продолжите с журналом progress.jsonl, запустив ту же команду.
 ```
 
 Spotify's [rate limits](https://developer.spotify.com/documentation/web-api/concepts/rate-limits) vary by app and endpoint. Run the same command after the reported time. Use one journal per Yandex and Spotify account pair. On the first run with this version, an older journal is associated with the accounts currently in use, so resume with the original pair. Run one importer per journal and leave playlist edits until the import ends.
 
-Spotify playlists created by the script are public. If the connection drops while creating a playlist, check Spotify for it before rerunning. JSON import creates a new playlist when tracks match, prints its URL, and has no progress journal.
+Spotify playlists created by the script are public. New playlists briefly use a unique name beginning with `yandex2spotify import`. The script saves the playlist ID before renaming it to the intended title. After a lost response, rerun with the same journal and leave the temporary name in place so the script can find it. If the script still cannot find the playlist, check Spotify for the temporary name printed in the error. Pass that exact name in quotes to `--retry-playlist-create` only after confirming it is absent.
+
+### Import from JSON
+
+```bash
+python3 importer.py -u <any-name> -j tracks.json -p json-progress.jsonl
+```
+
+Use an array of objects such as `[{"artist": "Artist", "track": "Song"}]`. Spotify credentials are sufficient. Keep the same ordered list and journal to resume, even if the file is moved or reformatted. Each list has its own progress, including repeated rows. Rerunning a completed list with the same journal reuses its result. For a separate copy or to start over with a fresh search, use a new journal path. The script prints the Spotify playlist URL once the searches finish and at least one track matches.
 
 ### Options
 
 | Flag | Meaning |
 |---|---|
 | `-i likes playlists albums artists` | Skip sections (any subset) |
-| `-p FILE` | Progress journal path (default `progress.jsonl`) — use one per account pair |
+| `-p FILE` | Progress journal path (default `progress.jsonl`) — use one per account pair or Spotify account in JSON mode |
 | `--start-after "Artist - Title"` | Skip everything up to and including this item |
 | `-c N` | Batch size for save requests, 1–100 (capped at 40 for library requests and 100 for playlist items) |
 | `-S` | Don't retry a multi-artist track with only the first artist |
 | `-T SEC` | Spotify request timeout |
 | `--redirect-uri URI` | Exact redirect URI registered with the Spotify app |
-| `-j FILE` | Import from a JSON list `[{"artist": "...", "track": "..."}]` into a new playlist |
+| `-j FILE` | Import or resume a JSON track list |
+| `--retry-playlist-create NAME` | Retry creation for the exact temporary name after confirming it is absent in Spotify |
 
 ### Tests
 

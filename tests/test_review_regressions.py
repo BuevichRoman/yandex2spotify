@@ -262,18 +262,19 @@ class MatchingReviewTest(unittest.TestCase):
 
 
 class JsonReviewTest(unittest.TestCase):
-    def test_json_mode_ignores_yandex_token_and_journal(self):
+    def test_json_mode_ignores_yandex_token_and_uses_progress(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'tracks.json'
             path.write_text(json.dumps([{'artist': 'Band', 'track': 'Song'}]), encoding='utf-8')
             spotify = FakeSpotify({'Band Song': [{'id': 'song'}]})
             argv = ['-u', 'user', '--id', 'cid', '--secret', 'sec', '-t', 'expired',
-                    '-p', str(Path(tmp) / 'missing' / 'progress.jsonl'), '-j', str(path)]
+                    '-p', str(Path(tmp) / 'json-progress.jsonl'), '-j', str(path)]
             with patch('importer.SpotifyOAuth'), patch('importer.SpotifyClient', return_value=spotify), \
                     patch('importer.cache_writable', return_value=True), patch('importer.create_yandex_client') as yandex:
                 self.assertEqual(importer.main(argv), 0)
             yandex.assert_not_called()
             self.assertEqual(spotify.saved, [['song']])
+            self.assertTrue((Path(tmp) / 'json-progress.jsonl').is_file())
 
     def test_json_validation_precedes_spotify_calls(self):
         with tempfile.TemporaryDirectory() as tmp:

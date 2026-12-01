@@ -85,6 +85,42 @@ class SpotifyPayloadTest(unittest.TestCase):
             make_importer(client, tmp).import_from_json(path)
             self.assert_payload()
 
+    def test_create_response_loss_recovers_over_the_spotify_http_contract(self):
+        client = self.make_client()
+        client.me = lambda: {'id': 'user'}
+        client.search = lambda *a, **kw: {'tracks': {'items': [{'id': self.TRACK_ID}]}}
+        names = []
+
+        def request(method, url, **kwargs):
+            route = url.removeprefix('https://api.spotify.com/v1/')
+            if (method, route) == ('POST', 'me/playlists'):
+                names.append(json.loads(kwargs['data'])['name'])
+                raise requests.ReadTimeout('response lost after creation')
+            if (method, route) == ('GET', 'me/playlists'):
+                self.assertEqual(kwargs['params'], {'limit': 50, 'offset': 0})
+                return response({'items': [{'name': names[0], 'id': self.PLAYLIST_ID, 'owner': {'id': 'user'}}],
+                                 'next': None})
+            if (method, route) == ('PUT', f'playlists/{self.PLAYLIST_ID}'):
+                self.assertEqual(json.loads(kwargs['data']), {'name': 'Imported from JSON'})
+                return response({})
+            if route == f'playlists/{self.PLAYLIST_ID}/items':
+                if method == 'GET':
+                    return response({'total': 0})
+                if method == 'POST':
+                    return response({'snapshot_id': 'saved'}, status=201)
+            self.fail(f'Unexpected Spotify request {method} {route}')
+
+        self.transport.side_effect = request
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'tracks.json')
+            with open(path, 'w', encoding='utf-8') as file:
+                json.dump([{'artist': 'Band', 'track': 'Song'}], file)
+            with self.assertRaises(requests.ReadTimeout):
+                make_importer(client, tmp).import_from_json(path)
+            make_importer(client, tmp).import_from_json(path)
+            self.assert_payload()
+        self.assertEqual(len(names), 1)
+
     def test_library_cli_uses_current_spotify_endpoints_for_all_sections(self):
         client = self.make_client()
         track = ya_track('Song', ['Band'])
@@ -108,6 +144,8 @@ class SpotifyPayloadTest(unittest.TestCase):
                 return response({})
             if (method, route) == ('POST', 'me/playlists'):
                 return response({'id': self.PLAYLIST_ID}, status=201)
+            if (method, route) == ('PUT', f'playlists/{self.PLAYLIST_ID}'):
+                return response({})
             if (method, route) == ('POST', f'playlists/{self.PLAYLIST_ID}/items'):
                 return response({'snapshot_id': 'saved'}, status=201)
             self.fail(f'Unexpected Spotify request {method} {route}')
@@ -122,8 +160,13 @@ class SpotifyPayloadTest(unittest.TestCase):
             progress = importer.Progress(path)
             self.assertEqual(progress.accounts, ('spotify-test', '123'))
             self.assertEqual(progress.done, {'like:1', 'pl:7:1', 'album:1', 'artist:1'})
-        writes = [call.kwargs['params']['uris'] for call in self.transport.call_args_list if call.args[0] == 'PUT']
+        calls = self.transport.call_args_list
+        writes = [call.kwargs['params']['uris'] for call in calls if call.args[1].endswith('/me/library')]
         self.assertEqual(writes, [f'spotify:track:{self.TRACK_ID}', 'spotify:album:Album123', 'spotify:artist:Artist123'])
+        create = next(call for call in calls if call.args[1].endswith('/me/playlists'))
+        self.assertRegex(json.loads(create.kwargs['data'])['name'], r'^yandex2spotify import [0-9a-f]{32}$')
+        rename = next(call for call in calls if call.args == ('PUT', f'https://api.spotify.com/v1/playlists/{self.PLAYLIST_ID}'))
+        self.assertEqual(json.loads(rename.kwargs['data']), {'name': 'Mix'})
 
 
 class YandexRetryTest(unittest.TestCase):

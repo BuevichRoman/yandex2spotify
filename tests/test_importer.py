@@ -27,6 +27,8 @@ class FakeSpotify:
         self.queries = []
         self.saved = []
         self.created_playlists = []
+        self.create_names = []
+        self.other_playlists = []
         self.cover_uploads = []
         self.playlist_contents = {}
 
@@ -39,8 +41,24 @@ class FakeSpotify:
         self.saved.append(list(tracks))
 
     def current_user_playlist_create(self, name):
+        self.create_names.append(name)
         self.created_playlists.append(name)
         return {'id': f'pl-{len(self.created_playlists)}'}
+
+    def playlist_change_details(self, playlist_id, name):
+        self.created_playlists[int(playlist_id.removeprefix('pl-')) - 1] = name
+
+    def playlist(self, playlist_id, fields=None):
+        return {'name': self.created_playlists[int(playlist_id.removeprefix('pl-')) - 1]}
+
+    def current_user_playlists(self, limit=50, offset=0):
+        all_playlists = self.other_playlists + [
+            {'id': f'pl-{i}', 'name': name, 'owner': {'id': self.me()['id']}}
+            for i, name in enumerate(self.created_playlists, start=1)
+        ]
+        return {'items': all_playlists[offset:offset + limit],
+                'next': f'https://api.spotify.com/v1/me/playlists?offset={offset + limit}&limit={limit}'
+                if offset + limit < len(all_playlists) else None}
 
     def playlist_upload_cover_image(self, playlist_id, image_b64):
         self.cover_uploads.append(playlist_id)
