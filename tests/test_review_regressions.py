@@ -1,4 +1,3 @@
-import contextlib
 import io
 import json
 import os
@@ -281,9 +280,10 @@ class JsonReviewTest(unittest.TestCase):
             path = Path(tmp) / 'tracks.json'
             path.write_text('[{"artist":"Band","track":"Song"},{"track":"Oops"}]', encoding='utf-8')
             argv = ['-u', 'user', '--id', 'cid', '--secret', 'sec', '-j', str(path)]
-            with patch('importer.SpotifyOAuth') as oauth, contextlib.redirect_stderr(io.StringIO()):
+            with patch('importer.SpotifyOAuth') as oauth, self.assertLogs('importer', level='ERROR') as logs:
                 self.assertEqual(importer.main(argv), 1)
             oauth.assert_not_called()
+            self.assertIn('JSON entry 2', '\n'.join(logs.output))
 
     def test_json_auth_error_does_not_create_empty_playlist(self):
         with tempfile.TemporaryDirectory() as tmp:

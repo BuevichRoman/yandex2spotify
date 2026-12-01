@@ -262,9 +262,11 @@ class ResumableImportTest(unittest.TestCase):
         argv = ['-u', 'user', '--id', 'cid', '--secret', 'sec',
                 '-j', str(self.path), '-p', str(self.path)]
         before = self.path.read_bytes()
-        with patch('importer.SpotifyOAuth') as oauth, patch('importer.SpotifyClient'):
+        with patch('importer.SpotifyOAuth') as oauth, patch('importer.SpotifyClient'), \
+                self.assertLogs('importer', level='ERROR') as logs:
             self.assertEqual(importer.main(argv), 1)
         oauth.assert_not_called()
+        self.assertIn('The JSON input and progress journal must be different files.', '\n'.join(logs.output))
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_progress_also_rejects_an_alias_of_the_input(self):
