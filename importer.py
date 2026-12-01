@@ -325,7 +325,7 @@ def retry_after_seconds(headers):
         try:
             date = parsedate_to_datetime(raw)
             return max(0, ceil(date.timestamp() - datetime.now().timestamp()))
-        except (ValueError, OverflowError, OSError):
+        except (TypeError, ValueError, OverflowError, OSError):
             return None
 
 

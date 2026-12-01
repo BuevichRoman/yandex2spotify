@@ -44,6 +44,10 @@ class SpotifyRetryTest(unittest.TestCase):
             importer.handle_spotify_exception(lambda: self.raise_error(error))()
         self.assertIsNone(result.exception.retry_after)
 
+    def test_retry_after_accepts_legacy_parser_error_for_invalid_date(self):
+        with patch('importer.parsedate_to_datetime', side_effect=TypeError):
+            self.assertIsNone(importer.retry_after_seconds({'Retry-After': 'not a date'}))
+
     @staticmethod
     def raise_error(error):
         raise error
